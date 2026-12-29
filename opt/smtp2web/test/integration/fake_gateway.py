@@ -59,6 +59,13 @@ class Handler(BaseHTTPRequestHandler):
             })
             action = STATE.actions.pop(0) if STATE.actions else 200
 
+        if action == 302:
+            # Following this redirect would return 200 for an unrelated GET.
+            self.send_response(302)
+            self.send_header('Location', '/__received')
+            self.end_headers()
+            return
+
         if action == 'drop':
             # Simulates a receiver that processed the request but whose response
             # was lost, exercising smtp2web's at-least-once delivery behavior.

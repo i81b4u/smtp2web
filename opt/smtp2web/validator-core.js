@@ -34,6 +34,12 @@ function validatePayload(payload) {
     if (!isTimestamp(payload.meta.receivedAt)) {
       errors.push('meta.receivedAt must be an ISO-8601 timestamp');
     }
+    const delivery = payload.meta.delivery;
+    if (delivery !== undefined && !isObject(delivery)) {
+      errors.push('meta.delivery must be an object');
+    } else if (delivery?.forwardedAt !== undefined && !isTimestamp(delivery.forwardedAt)) {
+      errors.push('meta.delivery.forwardedAt must be an ISO-8601 timestamp');
+    }
   }
 
   if (!isObject(payload.mail)) {

@@ -111,15 +111,25 @@ ensure_dir() {
   install -d -o "${owner}" -g "${group}" -m "${mode}" "${target_path}"
 }
 
+ensure_app_dir() {
+  if [ -L "$1" ]; then
+    echo "error: expected a real application directory at $1" >&2
+    exit 1
+  fi
+
+  ensure_dir "$1" root "${APP_GROUP}" 750
+}
+
 require_root
 ensure_group
 ensure_user
 
 ensure_dir /etc/smtp2web root "${APP_GROUP}" 750
 ensure_dir /etc/smtp2web/certs root "${APP_GROUP}" 750
-ensure_dir /opt/smtp2web "${APP_USER}" "${APP_GROUP}" 750
-ensure_dir /opt/smtp2web/test "${APP_USER}" "${APP_GROUP}" 750
-ensure_dir /opt/smtp2web/test/integration "${APP_USER}" "${APP_GROUP}" 750
+ensure_app_dir /opt/smtp2web
+ensure_app_dir /opt/smtp2web/node_modules
+ensure_app_dir /opt/smtp2web/test
+ensure_app_dir /opt/smtp2web/test/integration
 ensure_dir /var/log/smtp2web "${APP_USER}" adm 750
 ensure_empty_file /var/log/smtp2web/smtp2web.log "${APP_USER}" adm 640
 ensure_dir /var/lib/smtp2web "${APP_USER}" "${APP_GROUP}" 750
@@ -137,31 +147,36 @@ install_optional_file etc/smtp2web/certs/private.pem /etc/smtp2web/certs/private
 install_optional_file etc/smtp2web/certs/public.pem /etc/smtp2web/certs/public.pem root "${APP_GROUP}" 640
 install_optional_file etc/smtp2web/certs/rootca.pem /etc/smtp2web/certs/rootca.pem root "${APP_GROUP}" 640
 
-install_file opt/smtp2web/archive.js /opt/smtp2web/archive.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/certs.js /opt/smtp2web/certs.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/config.js /opt/smtp2web/config.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/debug.js /opt/smtp2web/debug.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/forwarder.js /opt/smtp2web/forwarder.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/INSTALL.md /opt/smtp2web/INSTALL.md "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/logger.js /opt/smtp2web/logger.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/mail.js /opt/smtp2web/mail.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/package.json /opt/smtp2web/package.json "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/package-lock.json /opt/smtp2web/package-lock.json "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/queue.js /opt/smtp2web/queue.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/README.md /opt/smtp2web/README.md "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/server.js /opt/smtp2web/server.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/test/validator-core.test.js /opt/smtp2web/test/validator-core.test.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/test/debug.test.js /opt/smtp2web/test/debug.test.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/test/archive.test.js /opt/smtp2web/test/archive.test.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/test/integration/fake_gateway.py /opt/smtp2web/test/integration/fake_gateway.py "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/test/integration/run.sh /opt/smtp2web/test/integration/run.sh "${APP_USER}" "${APP_GROUP}" 750
-install_file opt/smtp2web/validator-core.js /opt/smtp2web/validator-core.js "${APP_USER}" "${APP_GROUP}" 640
-install_file opt/smtp2web/validator.js /opt/smtp2web/validator.js "${APP_USER}" "${APP_GROUP}" 640
+install_file opt/smtp2web/archive.js /opt/smtp2web/archive.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/certs.js /opt/smtp2web/certs.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/config.js /opt/smtp2web/config.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/debug.js /opt/smtp2web/debug.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/durable-files.js /opt/smtp2web/durable-files.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/forwarder.js /opt/smtp2web/forwarder.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/INSTALL.md /opt/smtp2web/INSTALL.md root "${APP_GROUP}" 640
+install_file opt/smtp2web/logger.js /opt/smtp2web/logger.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/mail.js /opt/smtp2web/mail.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/package.json /opt/smtp2web/package.json root "${APP_GROUP}" 640
+install_file opt/smtp2web/package-lock.json /opt/smtp2web/package-lock.json root "${APP_GROUP}" 640
+install_file opt/smtp2web/queue.js /opt/smtp2web/queue.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/README.md /opt/smtp2web/README.md root "${APP_GROUP}" 640
+install_file opt/smtp2web/replay-archive.js /opt/smtp2web/replay-archive.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/server.js /opt/smtp2web/server.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/test/validator-core.test.js /opt/smtp2web/test/validator-core.test.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/test/debug.test.js /opt/smtp2web/test/debug.test.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/test/archive.test.js /opt/smtp2web/test/archive.test.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/test/queue.test.js /opt/smtp2web/test/queue.test.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/test/retry.test.js /opt/smtp2web/test/retry.test.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/test/delivery.test.js /opt/smtp2web/test/delivery.test.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/test/integration/fake_gateway.py /opt/smtp2web/test/integration/fake_gateway.py root "${APP_GROUP}" 640
+install_file opt/smtp2web/test/integration/run.sh /opt/smtp2web/test/integration/run.sh root "${APP_GROUP}" 750
+install_file opt/smtp2web/validator-core.js /opt/smtp2web/validator-core.js root "${APP_GROUP}" 640
+install_file opt/smtp2web/validator.js /opt/smtp2web/validator.js root "${APP_GROUP}" 640
 
 install_file etc/systemd/system/smtp2web.service /etc/systemd/system/smtp2web.service root root 644
 install_file etc/systemd/system/zip-smtp2web-archives.service /etc/systemd/system/zip-smtp2web-archives.service root root 644
 install_file etc/systemd/system/zip-smtp2web-archives.timer /etc/systemd/system/zip-smtp2web-archives.timer root root 644
 install_file etc/logrotate.d/smtp2web /etc/logrotate.d/smtp2web root root 644
-install_file usr/local/bin/zip-smtp2web-archives.sh /usr/local/bin/zip-smtp2web-archives.sh "${APP_USER}" "${APP_GROUP}" 750
+install_file usr/local/bin/zip-smtp2web-archives.sh /usr/local/bin/zip-smtp2web-archives.sh root "${APP_GROUP}" 750
 
 echo "smtp2web files, directories, ownership, and permissions have been installed."

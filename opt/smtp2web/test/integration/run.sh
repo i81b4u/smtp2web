@@ -125,6 +125,7 @@ send_mail() {
 
 start_instance() {
   local idempotency_enabled=$1
+  local tls_version=$2
   SMTP_PORT=$(free_port)
   SPOOL="$TEST_ROOT/spool"
   LOG="$TEST_ROOT/smtp2web.log"
@@ -133,7 +134,7 @@ start_instance() {
   # Generate a complete, isolated configuration. Fast retry and timeout values
   # keep failure scenarios quick without affecting production settings.
   TEST_ROOT="$TEST_ROOT" SMTP_PORT="$SMTP_PORT" GATEWAY_PORT="$GATEWAY_PORT" \
-    IDEMPOTENCY_ENABLED="$idempotency_enabled" python3 - <<'PY'
+    IDEMPOTENCY_ENABLED="$idempotency_enabled" TLS_VERSION="$tls_version" python3 - <<'PY'
 import json
 import os
 
@@ -146,9 +147,9 @@ config = {
     'port': int(os.environ['SMTP_PORT']), 'requireTLS': True,
     'maxMessageBytes': 1024 * 1024,
     'tls': {
-      'minVersion': 'TLSv1.2', 'maxVersion': 'TLSv1.3',
+      'minVersion': os.environ['TLS_VERSION'], 'maxVersion': os.environ['TLS_VERSION'],
       'selfSignedDays': 1, 'subjectAltNames': ['localhost'],
-      'ciphers': ['TLS_AES_256_GCM_SHA384', 'TLS_AES_128_GCM_SHA256'],
+      'ciphers': ['TLS_AES_128_GCM_SHA256', 'ECDHE-RSA-AES128-GCM-SHA256'],
       'key': os.path.join(root, 'certs', 'private.pem'),
       'cert': os.path.join(root, 'certs', 'public.pem'),
     },
@@ -163,7 +164,7 @@ config = {
     'format': 'json', 'timeoutSeconds': 1,
     'idempotency': {'enabled': os.environ['IDEMPOTENCY_ENABLED'] == 'true', 'header': 'Idempotency-Key'},
   },
-  'archive': {'enabled': False, 'path': os.path.join(root, 'archive')},
+  'archive': {'enabled': True, 'path': os.path.join(root, 'archive')},
   'log': {'path': os.path.join(root, 'smtp2web.log')},
 }
 with open(os.path.join(root, 'config.json'), 'w', encoding='utf-8') as output:
@@ -185,8 +186,6 @@ PY
 }
 
 stop_instance() {
-  # Test 6 restarts with a fresh config so the opt-in header is checked without
-  # changing the default receiver-compatible behavior tested above.
   kill "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
   SERVER_PID=''
@@ -200,33 +199,33 @@ wait_for_file "$TEST_ROOT/gateway-ready.json"
 GATEWAY_PORT=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["port"])' "$TEST_ROOT/gateway-ready.json")
 log "fake API gateway started on 127.0.0.1:${GATEWAY_PORT}"
 
-start_instance false
+start_instance false TLSv1.2
 
-log 'test 1/6: STARTTLS mail with HTTP 200 is forwarded once'
+log 'test 1/10: TLS 1.2 STARTTLS mail with HTTP 200 is forwarded once'
 configure_gateway '[200]'
 send_mail 'accepted over STARTTLS'
 wait_for_count 1
 assert_last_request 'accepted over STARTTLS' absent
 
-log 'test 2/6: plaintext SMTP is rejected when TLS is required'
+log 'test 2/10: plaintext SMTP is rejected when TLS is required'
 if swaks --server 127.0.0.1 --port "$SMTP_PORT" --from sender@example.test --to receiver@example.test --body plaintext >/dev/null 2>&1; then
   echo 'plaintext SMTP was accepted although TLS is required' >&2
   exit 1
 fi
 
-log 'test 3/6: HTTP 202 is accepted as successful asynchronous delivery'
+log 'test 3/10: HTTP 202 is accepted as successful asynchronous delivery'
 configure_gateway '[202]'
 send_mail 'accepted asynchronously'
 wait_for_count 2
 assert_last_request 'accepted asynchronously' absent
 
-log 'test 4/6: HTTP 500 keeps the item queued and retries successfully'
+log 'test 4/10: HTTP 500 keeps the item queued and retries successfully'
 configure_gateway '[500, 200]'
 send_mail 'retry after gateway failure'
 wait_for_count 4
 assert_last_request 'retry after gateway failure' absent
 
-log 'test 5/6: corrupt spool JSON is moved directly to quarantine'
+log 'test 5/10: corrupt spool JSON is moved directly to quarantine'
 printf '{not json\n' >"$SPOOL/corrupt.json"
 for _ in $(seq 1 100); do
   [ -e "$SPOOL/quarantine/corrupt.json" ] && break
@@ -234,12 +233,76 @@ for _ in $(seq 1 100); do
 done
 [ -e "$SPOOL/quarantine/corrupt.json" ]
 
+log 'test 6/10: the configured TLS maximum and minimum are enforced'
+if openssl s_client -starttls smtp -connect "127.0.0.1:$SMTP_PORT" -tls1_3 </dev/null >/dev/null 2>&1; then
+  echo 'TLS 1.3 was accepted with a TLS 1.2 maximum' >&2
+  exit 1
+fi
+wait_for_smtp
 stop_instance
-start_instance true
-log 'test 6/6: idempotency opt-in sends the stable message identifier header'
+start_instance true TLSv1.3
+if openssl s_client -starttls smtp -connect "127.0.0.1:$SMTP_PORT" -tls1_2 </dev/null >/dev/null 2>&1; then
+  echo 'TLS 1.2 was accepted with a TLS 1.3 minimum' >&2
+  exit 1
+fi
+
+log 'test 7/10: TLS 1.3 STARTTLS sends the opt-in idempotency key'
 configure_gateway '[200]'
 send_mail 'idempotency opt-in'
 wait_for_count 5
 assert_last_request 'idempotency opt-in' present
+
+log 'test 8/10: an archived message can be resent with a fresh idempotency key'
+original_id=$(curl -fsS "http://127.0.0.1:$GATEWAY_PORT/__received" |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["requests"][-1]["headers"]["Idempotency-Key"])')
+archived_file=''
+for _ in $(seq 1 100); do
+  archived_file=$(find "$TEST_ROOT/archive" -name "*_${original_id}.json" -print -quit)
+  [ -n "$archived_file" ] && break
+  sleep 0.05
+done
+[ -f "$archived_file" ]
+configure_gateway '[200]'
+SMTP2WEB_CONFIG="$CONFIG" node "$APP_DIR/replay-archive.js" "$archived_file"
+wait_for_count 6
+assert_last_request 'idempotency opt-in' present
+curl -fsS "http://127.0.0.1:$GATEWAY_PORT/__received" |
+  python3 -c '
+import json, sys
+requests = json.load(sys.stdin)["requests"]
+assert len(requests) == 6, len(requests)
+assert requests[-1]["headers"]["Idempotency-Key"] != sys.argv[1]
+' "$original_id"
+
+log 'test 9/10: HTTP 302 keeps the item queued for a fresh POST'
+configure_gateway '[302, 200]'
+send_mail 'redirect retry'
+wait_for_count 8
+assert_last_request 'redirect retry' present
+curl -fsS "http://127.0.0.1:$GATEWAY_PORT/__received" |
+  python3 -c '
+import json, sys
+first, retry = json.load(sys.stdin)["requests"][-2:]
+assert first["path"] == retry["path"]
+assert first["headers"]["Idempotency-Key"] == retry["headers"]["Idempotency-Key"]
+'
+
+log 'test 10/10: oversized DATA is rejected with a single warning'
+python3 - "$SMTP_PORT" "$LOG" <<'PYTHON'
+import json, smtplib, ssl, sys
+
+# Omit SIZE at MAIL FROM so the server handles multiple oversized DATA chunks.
+with smtplib.SMTP('127.0.0.1', int(sys.argv[1]), timeout=10) as smtp:
+    smtp.starttls(context=ssl._create_unverified_context())
+    smtp.ehlo()
+    assert smtp.mail('sender@example.test')[0] == 250
+    assert smtp.rcpt('receiver@example.test')[0] == 250
+    code, response = smtp.data(b'Subject: oversized\r\n\r\n' + (b'x' * 900 + b'\r\n') * 2000)
+    assert code >= 400 and b'size limit' in response, (code, response)
+with open(sys.argv[2], encoding='utf-8') as log:
+    warnings = [line for line in log if json.loads(line)['message'] == 'message exceeded size limit']
+    assert len(warnings) == 1, len(warnings)
+PYTHON
+[ "$(request_count)" -eq 8 ]
 
 log 'all smtp2web integration tests passed'

@@ -30,7 +30,7 @@ zip-smtp2web-archives.timer
 ## Requirements
 
 - Linux with systemd
-- Node.js 20.19.0 or newer
+- Node.js 24 LTS or a newer supported LTS release
 - npm
 - OpenSSL
 - `zip` and `flock` for archive compression
@@ -40,7 +40,7 @@ zip-smtp2web-archives.timer
 Install production dependencies after deploying or updating files:
 
 ```sh
-sudo su -s /bin/bash smtp2web -c 'cd /opt/smtp2web && npm ci --omit=dev'
+sudo npm ci --prefix /opt/smtp2web --omit=dev --ignore-scripts
 ```
 
 Start and inspect the service:
@@ -83,19 +83,34 @@ service group and not world-readable.
 
 ## Queue And Replay
 
-Incoming messages are written to `/var/lib/smtp2web/spool` before forwarding.
+Incoming messages are synced to `/var/lib/smtp2web/spool` before SMTP
+acknowledgement. The queue records HTTP acceptance on disk before archiving.
 Invalid JSON or structurally invalid spool files are moved to
-`spool/quarantine` without consuming delivery retries. Messages that exceed
-`queue.maxAttempts` are moved to `spool/failed`.
+`spool/quarantine` without consuming delivery retries. Items that reach
+`queue.maxAttempts` due to forwarding or archive errors go to `spool/failed`.
 
-Moving a failed JSON file back into the active spool is treated as a manual
-replay. Retry metadata is reset, while a preserved `forwardedAt` marker prevents
-duplicate HTTP delivery after an archive-only failure.
+If a spool file cannot be read, the queue and standalone validator leave it
+in place for the next scan. Read errors do not consume delivery attempts.
+Check the service log for repeated read warnings and verify file permissions
+and storage health.
+
+**Retry a failed message.** Move its JSON file from `spool/failed` back into the
+active spool. The queue resets the retry counter and keeps the original message
+UUID. If forwarding already succeeded, the preserved `forwardedAt` marker tells
+the queue to resume at archiving.
+
+**Resend a delivered message.** Run `replay-archive.js` on an archived JSON file.
+The command creates a new queue entry with a fresh message UUID and idempotency
+key when enabled. The [recovery and replay guide](INSTALL.md#recovery-and-replay)
+has both commands.
 
 Queued payload metadata includes `smtpEnvelope.mailFrom` and
 `smtpEnvelope.rcptTo` when received from SMTP. These are the SMTP `MAIL FROM`
 and `RCPT TO` envelope, distinct from the optional RFC message `From:` header,
 which is never fabricated.
+
+When incoming SMTP DATA exceeds `smtp.maxMessageBytes`, smtp2web rejects the
+message, logs one size warning and drains the remaining data without queuing it.
 
 ## Raw SMTP Debug Copies
 
@@ -110,9 +125,14 @@ controlled troubleshooting and protect and remove the data appropriately.
 ## HTTP Delivery Semantics
 
 By default, smtp2web provides at-least-once delivery: any HTTP 2xx response,
-including `200` and `202`, is treated as receiver acceptance. A network failure
-after a receiver processes a request can therefore result in a retry and a
-duplicate delivery.
+including `200` and `202`, is treated as receiver acceptance. A network
+failure after a receiver processes a request, or a crash before the service
+saves HTTP acceptance, can result in duplicate delivery.
+
+Use the final endpoint URL. smtp2web treats redirects as failed attempts and
+retries the original POST. After a failure, the message waits at least
+`queue.retryIntervalSeconds` before another automatic attempt, even when new
+mail triggers a queue scan.
 
 Receivers that support deduplication can opt in by setting
 `forwarder.idempotency.enabled` to `true`. smtp2web then sends the stable queue
@@ -120,6 +140,32 @@ UUID in the `Idempotency-Key` header (or the configured
 `forwarder.idempotency.header`). The receiver must record that value and return
 a 2xx response for repeats without processing them again. This setting is off
 by default, so existing receivers receive the same requests as before.
+
+## XML forwarding
+
+Set `forwarder.format` to `"xml"` to send XML over HTTP. The default is
+`"json"`. The spool, archives and replay input always use JSON.
+
+**Breaking change for XML receivers.** Each parsed header now has a
+`header` element with `name` and `value` children. This keeps names such as
+`123-tracking` valid as XML text. For example, the following fragment appears
+under `/smtp2webMessage/mail`.
+
+```xml
+<headers>
+  <header><name>subject</name><value>Test message</value></header>
+  <header><name>123-tracking</name><value>ABC123</value></header>
+  <header><name>123-tracking</name><value>DEF456</value></header>
+</headers>
+```
+
+Update XPath expressions such as `mail/headers/subject` to
+`mail/headers/header[name='subject']/value` relative to the document element.
+Names are the normalized keys from MailParser. Each value in a repeated
+header array gets its own entry. Structured values such as addresses retain
+their nested fields. MIME parameters use `params/parameter/name` and
+`params/parameter/value` inside the header value. The original
+`mail.headerLines` field is unchanged.
 
 ## Payload Validation
 
@@ -145,17 +191,18 @@ complete JSON payloads.
 
 `archive.timezone` is an IANA timezone used only for the `YYYY-MM-DD` archive
 directory (the packaged configuration uses `Europe/Amsterdam`). Timestamps
-such as `meta.receivedAt` remain UTC. Bucketing uses that SMTP acceptance time,
-avoiding retry and midnight races. Existing configuration without this setting
-retains UTC bucketing.
+such as `meta.receivedAt` remain UTC. Bucketing uses the original receipt
+timestamp across retries and archive resends. Configurations without this
+setting use UTC.
 
 `/usr/local/bin/zip-smtp2web-archives.sh` compresses archived JSON files into
 date-local zip files and removes archive directories older than its retention
-window. The installed systemd timer runs this daily.
+window. When enabled, the systemd timer runs it daily. The script uses the
+packaged archive path. If you change `archive.path`, update the script to match.
 
 ## Tests
 
-Run the structural validation tests:
+Run the unit tests from the installed application directory
 
 ```sh
 npm test
@@ -170,7 +217,7 @@ bundled Python HTTP listener as a controllable API gateway; it does not need
 root, systemd, or a running production installation, and does not touch the
 configured service or its data.
 
-Prerequisites are Python 3, `swaks`, `curl`, and OpenSSL. Run:
+Prerequisites are Python 3, `swaks` with TLS support, `curl`, and OpenSSL. Run:
 
 ```sh
 npm run test:integration
@@ -178,12 +225,16 @@ npm run test:integration
 
 The runner reports these scenarios as it executes them:
 
-1. STARTTLS mail forwarded after HTTP `200`.
+1. TLS 1.2 STARTTLS mail forwarded after HTTP `200`.
 2. Plain SMTP rejected when TLS is required.
 3. HTTP `202` accepted as asynchronous receiver acceptance.
 4. HTTP `500` retained and retried until a later `200`.
 5. Corrupt spool JSON moved directly to quarantine.
-6. Opt-in idempotency header matches the stable message UUID.
+6. STARTTLS enforces the configured minimum and maximum TLS versions.
+7. TLS 1.3 STARTTLS forwards the opt-in idempotency header.
+8. Archive replay sends a fresh idempotency key.
+9. HTTP `302` triggers a retry at the original endpoint with the same key.
+10. Oversized SMTP DATA is rejected with a single size warning.
 
 Temporary files are removed at the end of a run. To retain the generated
 configuration, certificates, logs, and spool for troubleshooting, run:
