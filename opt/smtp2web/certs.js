@@ -162,10 +162,7 @@ function ensureTlsCertificates(config, logger = console) {
       fs.chmodSync(caFile, 0o640);
     }
 
-    logger.warn?.('tls', 'certificates', 'generated self-signed SMTP certificate', {
-      key: keyFile,
-      cert: certFile
-    });
+    logger.warn?.(`Generated self-signed SMTP certificate at ${certFile}`);
 
     return true;
   } finally {
@@ -176,8 +173,6 @@ function ensureTlsCertificates(config, logger = console) {
 module.exports = { ensureTlsCertificates };
 
 if (require.main === module) {
-  const config = require('./config');
-  const logger = require('./logger');
-
-  ensureTlsCertificates(config, logger);
+  const config = require('./config.js');
+  ensureTlsCertificates(config);
 }

@@ -26,7 +26,7 @@ function getMaxMessageBytes() {
 }
 
 // Ensure TLS material exists before smtp-server reads key/cert from disk.
-ensureTlsCertificates(config, logger);
+ensureTlsCertificates(config);
 
 const maxMessageBytes = getMaxMessageBytes();
 
@@ -41,12 +41,10 @@ const server = new SMTPServer({
   key: fs.readFileSync(config.smtp.tls.key),
   cert: fs.readFileSync(config.smtp.tls.cert),
 
-  tls: {
-    minVersion: config.smtp.tls.minVersion,
-    maxVersion: config.smtp.tls.maxVersion,
-    ciphers: config.smtp.tls.ciphers.join(':'),
-    honorCipherOrder: true
-  },
+  minVersion: config.smtp.tls.minVersion ?? 'TLSv1.2',
+  maxVersion: config.smtp.tls.maxVersion ?? 'TLSv1.3',
+  ciphers: config.smtp.tls.ciphers?.join(':'),
+  honorCipherOrder: true,
 
   disabledCommands: ['AUTH'],
 
@@ -71,6 +69,8 @@ const server = new SMTPServer({
     }
 
     stream.on('data', c => {
+      // Drain rejected DATA without buffering or logging each remaining chunk.
+      if (finished) return;
       receivedBytes += c.length;
 
       // Enforce the local size limit while streaming so oversized messages do
@@ -147,6 +147,17 @@ const server = new SMTPServer({
       }
     });
   }
+});
+
+server.on('error', error => {
+  // smtp-server relays client socket and handshake errors to this listener.
+  // Listener failures without a client still terminate for systemd to restart.
+  if (!error.remoteAddress) throw error;
+
+  logger.warn('smtp', 'connection', 'SMTP connection failed', {
+    remote: error.remoteAddress,
+    error: error.message
+  });
 });
 
 function startServer() {

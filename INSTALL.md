@@ -9,7 +9,7 @@ Run all commands from the repository root unless noted otherwise.
 
 - Linux system with systemd
 - Root privileges
-- Node.js 20.19.0 or newer
+- Node.js 24 LTS or a newer supported LTS release
 - npm
 - OpenSSL
 - `zip`
@@ -57,6 +57,7 @@ At minimum, check:
 - `smtp.port`
 - `smtp.requireTLS`
 - `smtp.maxMessageBytes`
+- `smtp.tls.minVersion`, `smtp.tls.maxVersion`, and `smtp.tls.ciphers`
 - `smtp.tls.subjectAltNames`
 - `forwarder.endpoint`
 - `forwarder.format`
@@ -76,6 +77,11 @@ The default TLS certificate paths are:
 /etc/smtp2web/certs/rootca.pem
 ```
 
+SMTP applies the configured TLS versions and cipher list. If an existing
+`smtp.tls.ciphers` list contains only TLS 1.3 suites and you need TLS 1.2,
+add the TLS 1.2 suites from the packaged configuration or remove the list
+to use Node.js defaults. The installer preserves your live configuration.
+
 Certificate files are not included in a fresh installation. On first startup,
 `/opt/smtp2web/certs.js` creates self-signed certificate files if usable files
 are not already present. Operator-provided certificates can also be placed at
@@ -86,17 +92,11 @@ the configured paths before starting the service.
 Install production dependencies in the deployed application directory:
 
 ```sh
-sudo su -s /bin/bash smtp2web -c 'cd /opt/smtp2web && npm ci --omit=dev'
+sudo npm ci --prefix /opt/smtp2web --omit=dev --ignore-scripts
 ```
 
-If the installed npm version does not support `--omit=dev`, use:
-
-```sh
-sudo su -s /bin/bash smtp2web -c 'cd /opt/smtp2web && npm install --production'
-```
-
-Dependencies are exact in `package.json` and locked in `package-lock.json`. Use
-`npm audit --omit=dev` during updates and review lockfile changes before
+Dependencies are exact in `package.json` and locked in `package-lock.json`. From the repository root, use
+`npm --prefix opt/smtp2web audit --omit=dev` during updates and review lockfile changes before
 deployment.
 
 ## Reload And Start systemd Units
@@ -164,8 +164,7 @@ For a manual foreground test run, stop the systemd service first and then run:
 
 ```sh
 sudo systemctl stop smtp2web.service
-cd /opt/smtp2web
-sudo -u smtp2web node server.js
+sudo -u smtp2web node /opt/smtp2web/server.js
 ```
 
 ## Logs And Runtime Data
@@ -226,7 +225,7 @@ swaks --server <smtp-host> --port 2525 --tls --to test@example.org
 
 ## Automated Tests
 
-The structural unit tests and the integration suite are installed under
+The unit tests and the integration suite are installed under
 `/opt/smtp2web/test`. Run them as the service user after installing production
 dependencies:
 
@@ -235,15 +234,15 @@ sudo su -s /bin/bash smtp2web -c 'cd /opt/smtp2web && npm test'
 sudo su -s /bin/bash smtp2web -c 'cd /opt/smtp2web && npm run test:integration'
 ```
 
-The integration suite requires Python 3, `swaks`, `curl`, and OpenSSL. It starts
-temporary loopback-only smtp2web and fake-gateway processes; it does not start,
-stop, or use the configured systemd service, and it does not alter production
-configuration, mail queues, archives, or logs.
+The integration suite requires Python 3, `swaks` with TLS support, `curl`,
+and OpenSSL. It uses temporary loopback SMTP and HTTP processes, configuration,
+mail queues, archives, and logs.
 
-It verifies STARTTLS enforcement, HTTP `200` and `202` acceptance, retry after
-an HTTP `500`, corrupt-spool quarantine, and opt-in idempotency headers. The
-runner prints each scenario. Set `SMTP2WEB_TEST_KEEP=1` before the command to
-retain its temporary files when investigating a failure.
+It verifies STARTTLS version enforcement, HTTP `200` and `202` acceptance,
+retries after HTTP `302` and `500`, corrupt-spool quarantine, idempotency headers,
+archive replay and a single warning for oversized SMTP DATA.
+Set `SMTP2WEB_TEST_KEEP=1` before the command to retain its
+temporary files when investigating a failure.
 
 ## Archive Compression
 
@@ -257,8 +256,20 @@ Archive files are written atomically, so the compression timer only ever sees
 complete JSON payloads.
 
 `archive.timezone` selects only the archive directory's local calendar day;
-durable timestamps remain UTC and the day comes from SMTP acceptance time.
-Configurations without it retain UTC bucketing.
+timestamps remain UTC, and the archive day comes from the original
+`meta.receivedAt` timestamp. Configurations without this setting use UTC.
+
+The installed archive script is:
+
+```text
+/usr/local/bin/zip-smtp2web-archives.sh
+```
+
+When enabled, the systemd timer runs the script daily. It writes log lines
+to `/var/log/smtp2web/smtp2web.log`, compresses archived JSON files, and
+removes archive directories based on their modification time. The packaged
+script uses `/var/lib/smtp2web/archive`. If you change `archive.path`, update
+the compression script to match.
 
 ## Raw SMTP Debug Copies
 
@@ -268,60 +279,75 @@ the complete, pre-parser SMTP DATA (including bodies and attachments) to unique
 `/var/lib/smtp2web/debug`, created as `0700`, with files set to `0600`. This can
 expose sensitive data; protect and remove copies appropriately.
 
-The installed archive script is:
-
-```text
-/usr/local/bin/zip-smtp2web-archives.sh
-```
-
-The systemd timer runs it daily. The script writes structured log lines to
-`/var/log/smtp2web/smtp2web.log`, compresses archived JSON files into zip files, and
-removes archive directories older than its configured retention window.
-
 ## Recovery And Replay
 
 smtp2web validates durable metadata, parsed mail structure, and TLS session
 metadata before forwarding. It does not require optional `From`, `To`, or
-`Subject` headers. Invalid or corrupt spool files go directly to quarantine;
-queue files from releases before schema versioning remain replayable.
+`Subject` headers. Malformed JSON and invalid payloads go to quarantine.
+A read error leaves the file in the spool for a later scan without using a
+delivery attempt. Queue files from releases before schema versioning remain
+replayable.
 
-Archived JSON files can be replayed manually by copying them to the active spool
-directory:
+### Retry A Failed Message
 
-```text
-/var/lib/smtp2web/spool/
+Move the JSON file from the failed queue back into the active spool. With the
+default paths, run
+
+```sh
+sudo -u smtp2web mv /var/lib/smtp2web/spool/failed/message.json /var/lib/smtp2web/spool/
 ```
 
-Files moved from the failed queue back into the active spool are treated as
-manual replays. The retry counter and failure metadata are reset automatically.
-If a message had already been forwarded successfully but failed during
-archiving, its `forwardedAt` marker is preserved so replay retries archiving
-without sending a duplicate HTTP request.
+Substitute the actual filename and use `queue.failedPath` and `queue.path` if
+you configured custom paths. On the next queue pass, smtp2web clears the retry
+and failure metadata and keeps the original message UUID. HTTP retries
+therefore reuse the original idempotency key when enabled. If the receiver
+already accepted the message and archiving failed, the preserved
+`forwardedAt` marker tells smtp2web to resume at archiving.
+
+### Resend A Delivered Message From The Archive
+
+Extract the JSON first if it is in a zip archive. Make the file readable by
+`smtp2web`, then run
+
+```sh
+sudo -u smtp2web node /opt/smtp2web/replay-archive.js /path/to/archived-message.json
+```
+
+The command queues a copy with a new message UUID and a fresh idempotency key
+when enabled. The running service picks it up on its next queue pass. The
+copy keeps the original `meta.receivedAt`, which determines the archive day.
 
 ## Updating An Existing Installation
+
+Before upgrading, check that `forwarder.endpoint` is the final URL. Redirects
+now count as failed attempts. If `forwarder.format` is `"xml"`, update the
+receiver to read the [new XML header format](README.md#xml-forwarding)
+before restarting smtp2web. This also applies to queued mail and archive
+replays sent after the upgrade. JSON receivers need no header changes.
 
 Pull the latest repository changes and rerun the installer:
 
 ```sh
 git pull
+sudo systemctl stop smtp2web.service
 sudo ./install.sh
 sudo systemctl daemon-reload
 ```
 
 The installer preserves the existing `/etc/smtp2web/config.json`; it only
 installs the packaged example configuration on a new installation. Review the
-release changes and update the live configuration manually when new settings
-are introduced.
+live TLS settings before starting the updated service, especially if
+clients use TLS 1.2. See the TLS configuration notes above.
 
-Then reinstall Node.js dependencies if `package.json` or `package-lock.json`
-changed:
+Reinstall Node.js dependencies as root after updating. The installed application
+and its dependencies are root-owned, and the service account can read them.
 
 ```sh
-sudo su -s /bin/bash smtp2web -c 'cd /opt/smtp2web && npm ci --omit=dev'
+sudo npm ci --prefix /opt/smtp2web --omit=dev --ignore-scripts
 ```
 
 Restart the service:
 
 ```sh
-sudo systemctl restart smtp2web.service
+sudo systemctl start smtp2web.service
 ```

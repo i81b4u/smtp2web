@@ -5,7 +5,9 @@ const config = require('./config');
 const logger = require('./logger');
 const { forward } = require('./forwarder');
 const { archivePayload } = require('./archive');
+const { readValidatedFile } = require('./validator');
 const { validatePayload } = require('./validator-core');
+const { ensureDurableDirectory, syncDirectory, writeJsonAtomic } = require('./durable-files');
 
 const SPOOL = config.queue.path;
 const QUARANTINE = path.join(SPOOL, 'quarantine');
@@ -14,31 +16,18 @@ const MAX_ATTEMPTS = config.queue.maxAttempts || 10;
 
 let processing = false;
 let retryTimer;
+let queueDirectories;
 
 // Queue directories are created lazily so a fresh installation can start with
 // only the configured parent paths present.
-async function ensureQueueDirs() {
-  await fs.mkdir(SPOOL, { recursive: true });
-  await fs.mkdir(QUARANTINE, { recursive: true });
-  await fs.mkdir(FAILED, { recursive: true });
-}
-
-async function writeQueueFileAtomic(file, payload) {
-  const tmpFile = `${file}.${process.pid}.${Date.now()}.tmp`;
-
-  // Write to a temporary file and rename it into place so the processor never
-  // sees a partially written queue item.
-  await fs.writeFile(tmpFile, JSON.stringify(payload, null, 2));
-  await fs.rename(tmpFile, file);
-}
-
-async function quarantineFile(full, file, error) {
-  await fs.mkdir(QUARANTINE, { recursive: true });
-  await fs.rename(full, path.join(QUARANTINE, file));
-  logger.error('queue', 'quarantine', 'invalid payload moved to quarantine', {
-    file,
-    error
-  });
+function ensureQueueDirs() {
+  // Wait for the same initialization across concurrent SMTP deliveries.
+  queueDirectories ??= (async () => {
+    await ensureDurableDirectory(SPOOL);
+    await ensureDurableDirectory(QUARANTINE);
+    await ensureDurableDirectory(FAILED);
+  })().finally(() => { queueDirectories = undefined; });
+  return queueDirectories;
 }
 
 function markDeliveryFailure(payload, err) {
@@ -87,11 +76,10 @@ function markForwarded(payload) {
 }
 
 async function archiveForwardedPayload(payload) {
+  if (!config.archive.enabled) return;
+
   // The queue item is removed only after this archive step succeeds.
   await archivePayload(payload);
-  payload.meta ??= {};
-  payload.meta.delivery ??= {};
-  payload.meta.delivery.archivedAt = new Date().toISOString();
 
   logger.info('archive', 'store', 'payload archived', {
     messageId: payload?.meta?.messageId
@@ -114,7 +102,7 @@ async function processQueueOnce() {
   }
 }
 
-async function enqueue(payload) {
+async function enqueue(payload, { processImmediately = true } = {}) {
   // The queue filename is random and independent from untrusted mail headers.
   const id = crypto.randomUUID();
   payload.meta ??= {};
@@ -124,12 +112,25 @@ async function enqueue(payload) {
 
   const file = path.join(SPOOL, `${id}.json`);
 
-  await writeQueueFileAtomic(file, payload);
+  await writeJsonAtomic(file, payload);
 
   logger.info('queue', 'enqueue', 'message queued', { messageId: id });
 
   // Try delivery immediately; the interval processor will handle later retries.
-  processQueueOnce();
+  if (processImmediately) processQueueOnce();
+  return id;
+}
+
+async function replayArchive(file) {
+  const payload = JSON.parse(await fs.readFile(file, 'utf8'));
+  const validation = validatePayload(payload);
+  if (!validation.valid) {
+    throw new Error(`Invalid archive payload: ${validation.errors.join('; ')}`);
+  }
+
+  // An intentional resend is a new delivery and needs a fresh idempotency key.
+  delete payload.meta.delivery;
+  return enqueue(payload, { processImmediately: false });
 }
 
 async function processQueue() {
@@ -141,24 +142,8 @@ async function processQueue() {
     if (!file.endsWith('.json')) continue;
 
     const full = path.join(SPOOL, file);
-    let payload;
-
-    try {
-      payload = JSON.parse(await fs.readFile(full, 'utf8'));
-    } catch (err) {
-      // Corrupt or manually edited files are moved aside instead of blocking
-      // the rest of the queue.
-      await quarantineFile(full, file, err.message);
-      continue;
-    }
-
-    const validation = validatePayload(payload);
-    if (!validation.valid) {
-      // Structural errors cannot be repaired by retrying a downstream HTTP
-      // request, so retain the file for inspection immediately.
-      await quarantineFile(full, file, validation.errors.join('; '));
-      continue;
-    }
+    const payload = await readValidatedFile(file, 'queue');
+    if (!payload) continue;
 
     if (resetReplayFailureState(payload)) {
       logger.info('queue', 'replay', 'failed message replay started', {
@@ -167,16 +152,25 @@ async function processQueue() {
       });
     }
 
+    // New mail triggers a full scan. Respect the retry interval even on
+    // these extra passes, including after a restart or an archive failure.
+    const lastAttempt = Date.parse(payload.meta.delivery?.lastAttemptAt);
+    if (Date.now() - lastAttempt < config.queue.retryIntervalSeconds * 1000) {
+      continue;
+    }
+
     try {
       if (!payload?.meta?.delivery?.forwardedAt) {
         await forward(payload);
         markForwarded(payload);
+        await writeJsonAtomic(full, payload);
       }
 
       // If archiving fails after forwarding, the persisted forwardedAt marker
       // lets the next pass retry archiving without another HTTP POST.
       await archiveForwardedPayload(payload);
       await fs.unlink(full);
+      await syncDirectory(SPOOL);
       logger.info('queue', 'cleanup', 'message removed from queue', {
         messageId: payload?.meta?.messageId
       });
@@ -186,7 +180,7 @@ async function processQueue() {
       if (attempts >= MAX_ATTEMPTS) {
         // Preserve permanently failed payloads for manual inspection/replay.
         markPermanentlyFailed(payload);
-        await writeQueueFileAtomic(full, payload);
+        await writeJsonAtomic(full, payload);
         await fs.rename(full, path.join(FAILED, file));
         logger.error('queue', 'failed', 'delivery failed permanently', {
           file,
@@ -197,7 +191,7 @@ async function processQueue() {
         continue;
       }
 
-      await writeQueueFileAtomic(full, payload);
+      await writeJsonAtomic(full, payload);
       logger.warn('queue', 'retry', 'delivery failed, will retry', {
         file,
         messageId: payload?.meta?.messageId,
@@ -220,4 +214,4 @@ function startQueueProcessor() {
   return retryTimer;
 }
 
-module.exports = { enqueue, processQueueOnce, startQueueProcessor };
+module.exports = { enqueue, processQueueOnce, replayArchive, startQueueProcessor };

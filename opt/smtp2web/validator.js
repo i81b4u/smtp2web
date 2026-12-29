@@ -15,26 +15,42 @@ async function ensureQuarantineDir() {
   await fs.mkdir(QUARANTINE, { recursive: true });
 }
 
-async function validateFile(file) {
+// Both the queue and the standalone validator must distinguish an unreadable
+// file from a successfully read file whose contents are invalid.
+async function readValidatedFile(file, component = 'validator') {
   const full = path.join(SPOOL, file);
-
+  let contents;
   try {
-    // This validator is intended as a spool health check for files that may
-    // have been manually edited or copied in for replay.
-    const data = JSON.parse(await fs.readFile(full, 'utf8'));
-
-    const validation = validatePayload(data);
-    if (!validation.valid) {
-      throw new Error(validation.errors.join('; '));
-    }
+    contents = await fs.readFile(full, 'utf8');
   } catch (err) {
-    await ensureQuarantineDir();
-    await fs.rename(full, path.join(QUARANTINE, file));
-    logger.error('validator', 'quarantine', 'invalid file moved to quarantine', {
-      file,
-      error: err.message
-    });
+    // Another scan may already have removed the item.
+    if (err.code !== 'ENOENT') {
+      logger.warn(component, 'read', 'spool read failed, will retry on next scan', {
+        file, error: err.message
+      });
+    }
+    return null;
   }
+
+  let payload;
+  let error;
+  try {
+    payload = JSON.parse(contents);
+  } catch (err) {
+    error = err.message;
+  }
+  if (!error) {
+    const validation = validatePayload(payload);
+    if (validation.valid) return payload;
+    error = validation.errors.join('; ');
+  }
+
+  await ensureQuarantineDir();
+  await fs.rename(full, path.join(QUARANTINE, file));
+  logger.error(component, 'quarantine', 'invalid payload moved to quarantine', {
+    file, error
+  });
+  return null;
 }
 
 async function runValidator() {
@@ -49,7 +65,7 @@ async function runValidator() {
 
     for (const file of files) {
       if (!file.endsWith('.json')) continue;
-      await validateFile(file);
+      await readValidatedFile(file);
     }
   } catch (err) {
     logger.error('validator', 'run', 'validator run failed', {
@@ -76,4 +92,4 @@ if (require.main === module) {
   startValidator();
 }
 
-module.exports = { runValidator, startValidator };
+module.exports = { readValidatedFile, runValidator, startValidator };

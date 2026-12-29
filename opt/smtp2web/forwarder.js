@@ -4,6 +4,30 @@ const config = require('./config');
 const logger = require('./logger');
 const { validatePayload } = require('./validator-core');
 
+// MailParser groups repeated fields into arrays. Use one XML entry per
+// value so arbitrary header and MIME parameter names only appear as text.
+function xmlEntries(fields) {
+  return Object.entries(fields).flatMap(([name, field]) => {
+    const values = Array.isArray(field) ? field : [field];
+    return values.map(value => {
+      if (value?.params) {
+        value = { ...value, params: { parameter: xmlEntries(value.params) } };
+      }
+      return { name, value };
+    });
+  });
+}
+
+function toXml(payload) {
+  // Work on a JSON copy so archives, retries and JSON receivers keep the
+  // original header maps, including structured values such as addresses.
+  const copy = JSON.parse(JSON.stringify(payload));
+  for (const part of [copy.mail, ...(copy.mail.attachments ?? [])]) {
+    if (part.headers) part.headers = { header: xmlEntries(part.headers) };
+  }
+  return convert.js2xml(copy, { compact: true, spaces: 0 });
+}
+
 async function forward(payload) {
   // Validate again at the delivery boundary. The queue quarantines malformed
   // spool files earlier; this protects callers that invoke forward directly.
@@ -22,7 +46,7 @@ async function forward(payload) {
   if (config.forwarder.format === 'xml') {
     // JSON is the internal canonical format. XML is generated only at the
     // forwarding edge for receivers that require it.
-    const xml = convert.json2xml(JSON.stringify(payload), { compact: true, spaces: 0 });
+    const xml = toXml(payload);
     body = `<?xml version="1.0" encoding="UTF-8"?>\n<smtp2webMessage>\n${xml}\n</smtp2webMessage>`;
     headers = { 'Content-Type': 'application/xml; charset=UTF-8' };
   } else {
@@ -50,6 +74,8 @@ async function forward(payload) {
     body,
     {
       headers,
+      // A redirect can turn the POST into a GET that succeeds without delivery.
+      maxRedirects: 0,
       timeout: config.forwarder.timeoutSeconds * 1000
     }
   );
