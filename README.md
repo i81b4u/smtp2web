@@ -13,6 +13,7 @@ The repository is laid out as a root-relative Linux filesystem tree plus
 ```text
 /etc/smtp2web/config.json
 /etc/smtp2web/certs/
+/usr/local/bin/update-smtp2web-modules.sh
 /opt/smtp2web/
 /usr/local/bin/zip-smtp2web-archives.sh
 /var/lib/smtp2web/spool/
@@ -37,6 +38,7 @@ zip-smtp2web-archives.timer
 - Root privileges for installation
 - Node.js 24 LTS or a newer supported LTS release
 - npm
+- `runuser` from `util-linux`
 - OpenSSL
 - `zip` and `flock` for archive compression
 - A firewall that can restrict the SMTP listener to trusted sources
@@ -47,7 +49,7 @@ zip-smtp2web-archives.timer
 git clone https://github.com/i81b4u/smtp2web.git
 cd smtp2web
 sudo ./install.sh
-sudo npm ci --prefix /opt/smtp2web --omit=dev --ignore-scripts
+sudo /usr/local/bin/update-smtp2web-modules.sh
 sudo editor /etc/smtp2web/config.json
 sudo systemctl daemon-reload
 sudo systemctl enable --now smtp2web.service
@@ -56,6 +58,10 @@ sudo systemctl enable --now zip-smtp2web-archives.timer
 
 See [INSTALL.md](INSTALL.md) for detailed installation, update, firewall, and
 verification steps and [changelog.md](changelog.md) for recent changes.
+
+For later dependency refreshes, stop smtp2web before running the helper.
+It installs the locked versions and verifies module access as the service
+user. See [dependency maintenance](INSTALL.md#dependency-maintenance).
 
 ## TLS Certificates
 

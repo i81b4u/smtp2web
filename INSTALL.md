@@ -11,6 +11,7 @@ Run all commands from the repository root unless noted otherwise.
 - Root privileges
 - Node.js 24 LTS or a newer supported LTS release
 - npm
+- `runuser` from `util-linux`
 - OpenSSL
 - `zip`
 - `flock`, usually provided by `util-linux`
@@ -92,8 +93,19 @@ the configured paths before starting the service.
 Install production dependencies in the deployed application directory:
 
 ```sh
-sudo npm ci --prefix /opt/smtp2web --omit=dev --ignore-scripts
+sudo /usr/local/bin/update-smtp2web-modules.sh
 ```
+
+The helper runs `npm ci --omit=dev --ignore-scripts` in `/opt/smtp2web`.
+The installer sets `/opt/smtp2web` and its `node_modules` directory to
+`root:smtp2web` with mode `2750`. The setgid bit makes new entries inherit
+the `smtp2web` group. Both directories need it because npm can reuse an
+existing `node_modules` directory.
+
+The helper uses umask `0027`, restores `root:smtp2web` ownership throughout
+`node_modules` and reapplies mode `2750` to the application directory and
+all dependency directories. It sets executable files to `0750` and other
+files to `0640`, then verifies module loading as `smtp2web` using `/usr/bin/node`.
 
 Dependencies are exact in `package.json` and locked in `package-lock.json`. From the repository root, use
 `npm --prefix opt/smtp2web audit --omit=dev` during updates and review lockfile changes before
@@ -317,6 +329,21 @@ The command queues a copy with a new message UUID and a fresh idempotency key
 when enabled. The running service picks it up on its next queue pass. The
 copy keeps the original `meta.receivedAt`, which determines the archive day.
 
+## Dependency Maintenance
+
+To reinstall the deployed versions or repair module permissions, run
+
+```sh
+sudo systemctl stop smtp2web.service &&
+sudo /usr/local/bin/update-smtp2web-modules.sh &&
+sudo systemctl start smtp2web.service
+```
+
+The helper leaves service management to the operator. Keep the service stopped
+while npm replaces the modules. If a step fails, correct the error and rerun
+the sequence. To change versions, update and review `package.json` and
+`package-lock.json` in the repository, then follow the upgrade steps below.
+
 ## Updating An Existing Installation
 
 Before upgrading, check that `forwarder.endpoint` is the final URL. Redirects
@@ -343,7 +370,7 @@ Reinstall Node.js dependencies as root after updating. The installed application
 and its dependencies are root-owned, and the service account can read them.
 
 ```sh
-sudo npm ci --prefix /opt/smtp2web --omit=dev --ignore-scripts
+sudo /usr/local/bin/update-smtp2web-modules.sh
 ```
 
 Restart the service:
