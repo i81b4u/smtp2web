@@ -57,7 +57,7 @@ sudo systemctl enable --now zip-smtp2web-archives.timer
 ```
 
 See [INSTALL.md](INSTALL.md) for detailed installation, update, firewall, and
-verification steps and [changelog.md](changelog.md) for recent changes.
+verification steps.
 
 For later dependency refreshes, stop smtp2web before running the helper.
 It installs the locked versions and verifies module access as the service
