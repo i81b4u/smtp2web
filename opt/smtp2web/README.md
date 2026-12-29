@@ -11,6 +11,7 @@ runtime data, and logs live outside this directory:
 ```text
 /etc/smtp2web/config.json
 /etc/smtp2web/certs/
+/usr/local/bin/update-smtp2web-modules.sh
 /var/lib/smtp2web/spool/
 /var/lib/smtp2web/spool/failed/
 /var/lib/smtp2web/spool/quarantine/
@@ -32,6 +33,7 @@ zip-smtp2web-archives.timer
 - Linux with systemd
 - Node.js 24 LTS or a newer supported LTS release
 - npm
+- `runuser` from `util-linux`
 - OpenSSL
 - `zip` and `flock` for archive compression
 
@@ -40,7 +42,7 @@ zip-smtp2web-archives.timer
 Install production dependencies after deploying or updating files:
 
 ```sh
-sudo npm ci --prefix /opt/smtp2web --omit=dev --ignore-scripts
+sudo /usr/local/bin/update-smtp2web-modules.sh
 ```
 
 Start and inspect the service:
@@ -64,6 +66,10 @@ Tail logs:
 sudo tail -f /var/log/smtp2web/smtp2web.log
 journalctl -u smtp2web.service -f
 ```
+
+For later dependency refreshes, stop smtp2web before running the helper.
+It installs the locked versions and verifies module access as the service
+user. See [dependency maintenance](INSTALL.md#dependency-maintenance).
 
 ## TLS Certificates
 

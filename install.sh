@@ -117,7 +117,7 @@ ensure_app_dir() {
     exit 1
   fi
 
-  ensure_dir "$1" root "${APP_GROUP}" 750
+  ensure_dir "$1" root "${APP_GROUP}" "${2:-750}"
 }
 
 require_root
@@ -126,8 +126,9 @@ ensure_user
 
 ensure_dir /etc/smtp2web root "${APP_GROUP}" 750
 ensure_dir /etc/smtp2web/certs root "${APP_GROUP}" 750
-ensure_app_dir /opt/smtp2web
-ensure_app_dir /opt/smtp2web/node_modules
+# npm ci reuses node_modules, so both directories need group inheritance.
+ensure_app_dir /opt/smtp2web 2750
+ensure_app_dir /opt/smtp2web/node_modules 2750
 ensure_app_dir /opt/smtp2web/test
 ensure_app_dir /opt/smtp2web/test/integration
 ensure_dir /var/log/smtp2web "${APP_USER}" adm 750
@@ -177,6 +178,7 @@ install_file etc/systemd/system/smtp2web.service /etc/systemd/system/smtp2web.se
 install_file etc/systemd/system/zip-smtp2web-archives.service /etc/systemd/system/zip-smtp2web-archives.service root root 644
 install_file etc/systemd/system/zip-smtp2web-archives.timer /etc/systemd/system/zip-smtp2web-archives.timer root root 644
 install_file etc/logrotate.d/smtp2web /etc/logrotate.d/smtp2web root root 644
+install_file usr/local/bin/update-smtp2web-modules.sh /usr/local/bin/update-smtp2web-modules.sh root root 750
 install_file usr/local/bin/zip-smtp2web-archives.sh /usr/local/bin/zip-smtp2web-archives.sh root "${APP_GROUP}" 750
 
 echo "smtp2web files, directories, ownership, and permissions have been installed."
